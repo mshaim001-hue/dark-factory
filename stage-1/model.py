@@ -1,9 +1,11 @@
 """Validation and state transitions for Exposure Stage 1."""
 
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from functools import lru_cache
 from heapq import nsmallest
+from operator import itemgetter
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -168,8 +170,11 @@ def fix_delay(severity):
 
 
 def weight(deployment, advisory, overdue):
-    return (deployment["criticality"] * advisory["severity"]
-            * (10 if advisory["exploited_day"] is not None else 1)
+    return deployment["criticality"] * advisory_weight(advisory, overdue)
+
+
+def advisory_weight(advisory, overdue):
+    return (advisory["severity"] * (10 if advisory["exploited_day"] is not None else 1)
             * (5 if overdue else 1))
 
 
@@ -185,6 +190,10 @@ class Fleet:
         self.by_package = defaultdict(dict)
         self.open = {}
         self.plans = {}
+        self.sorted_releases = {}
+        self.targets = defaultdict(dict)
+        self.exposure_profiles = {}
+        self.plan_choices = {}
         self.summary_cache = None
         if reset is not None:
             validate_reset(reset)
@@ -237,6 +246,10 @@ class Fleet:
         if body["version"] in releases:
             conflict("already_released")
         releases[body["version"]] = body["day"]
+        self.plan_choices.clear()
+        self.sorted_releases.pop(body["package"], None)
+        for advisory_id in self.by_package.get(body["package"], {}):
+            self.targets.pop(advisory_id, None)
         return 201, {"release": body}
 
     def write_advisory(self, resource, body):
@@ -254,6 +267,8 @@ class Fleet:
             version = packages.get(package)
             if version is not None and affected(ranges, version_key(version)):
                 self.open[deployment_id][advisory_id] = (day, day + fix_delay(advisory["severity"]))
+                self.exposure_profiles.pop(deployment_id, None)
+        self.plan_choices.clear()
         return 201, {"advisory": advisory}
 
     def write_exploit(self, resource, body):
@@ -261,6 +276,7 @@ class Fleet:
         if advisory["exploited_day"] is not None:
             conflict("already_exploited")
         self.advisories[resource] = dict(advisory, exploited_day=body["day"])
+        self.plan_choices.clear()
         return 200, {"advisory": self.advisories[resource]}
 
     def write_scan(self, resource, body):
@@ -281,6 +297,8 @@ class Fleet:
                         current[advisory_id] = (day, day + fix_delay(severity))
         self.open[resource] = current
         self.installed[resource] = packages
+        self.exposure_profiles.pop(resource, None)
+        self.plan_choices.clear()
         entries = [{"package": name, "version": packages[name]} for name in sorted(packages)]
         deployment = dict(self.deployments[resource], packages=entries, last_scan_day=day)
         self.deployments[resource] = deployment
@@ -310,41 +328,110 @@ class Fleet:
         self.plans[day] = plan
         return 201, {"plan": plan}
 
+    def candidate(self, advisory_id, package, version):
+        by_version = self.targets[advisory_id]
+        if version not in by_version:
+            if package not in self.sorted_releases:
+                self.sorted_releases[package] = sorted(
+                    (version_key(value), value) for value in self.releases[package]
+                )
+            releases = self.sorted_releases[package]
+            ranges = self.by_package[package][advisory_id]
+            index = bisect_right(releases, version_key(version), key=itemgetter(0))
+            target = None
+            while index < len(releases):
+                parsed, value = releases[index]
+                containing = [end for start, end in ranges
+                              if (start is None or start <= parsed)
+                              and (end is None or parsed < end)]
+                if not containing:
+                    target = value
+                    break
+                if None in containing:
+                    break
+                index = bisect_left(releases, max(containing), key=itemgetter(0))
+            by_version[version] = target
+        return by_version[version]
+
     def upgrades(self, day, slots):
         if not slots:
             return []
-        versions = {}
-        choices = {}
-        best = {}
+        eligible = []
         weekday = day % 7
         for deployment_id, exposures in self.open.items():
             deployment = self.deployments[deployment_id]
             if weekday not in deployment["windows"]:
                 continue
-            for advisory_id, (_, deadline) in exposures.items():
-                advisory = self.advisories[advisory_id]
-                package = advisory["package"]
-                version = self.installed[deployment_id][package]
-                key = advisory_id, version
-                if key not in choices:
-                    if package not in versions:
-                        versions[package] = sorted(self.releases[package], key=version_key)
-                    installed = version_key(version)
-                    ranges = self.by_package[package][advisory_id]
-                    choices[key] = next(
-                        (target for target in versions[package]
-                         if version_key(target) > installed and not affected(ranges, version_key(target))),
-                        None,
-                    )
-                target = choices[key]
-                if target is None:
-                    continue
-                priority = -weight(deployment, advisory, day > deadline), deployment_id, advisory_id
-                group = deployment_id, package
-                if group not in best or priority < best[group][0]:
-                    best[group] = priority, target
-        return [{"deployment_id": group[0], "package": group[1], "version": chosen[1]}
-                for group, chosen in nsmallest(slots, best.items(), key=lambda item: item[1][0])]
+            if deployment_id not in self.exposure_profiles:
+                installed = self.installed[deployment_id]
+                self.exposure_profiles[deployment_id] = tuple(
+                    (advisory_id, deadline, installed[self.advisories[advisory_id]["package"]])
+                    for advisory_id, (_, deadline) in exposures.items()
+                )
+            profile = self.exposure_profiles[deployment_id]
+            for package, (negative_weight, advisory_id, target) in self.choices(profile, day).items():
+                eligible.append((negative_weight * deployment["criticality"], deployment_id,
+                                 advisory_id, package, target))
+        return [{"deployment_id": deployment_id, "package": package, "version": target}
+                for _, deployment_id, _, package, target in nsmallest(slots, eligible)]
+
+    def choices(self, profile, day):
+        # Criticality scales every advisory on a deployment equally. A profile can
+        # share its best upgrade until a qualifying exposure becomes overdue.
+        cached = self.plan_choices.get(profile)
+        if cached is not None:
+            until, best = cached
+            if until is None or day <= until:
+                return best
+        best = {}
+        next_deadline = None
+        for advisory_id, deadline, version in profile:
+            advisory = self.advisories[advisory_id]
+            package = advisory["package"]
+            target = self.candidate(advisory_id, package, version)
+            if target is None:
+                continue
+            overdue = day > deadline
+            if not overdue and (next_deadline is None or deadline < next_deadline):
+                next_deadline = deadline
+            choice = -advisory_weight(advisory, overdue), advisory_id, target
+            if package not in best or choice < best[package]:
+                best[package] = choice
+        self.plan_choices[profile] = next_deadline, best
+        return best
+
+    def validate_plan(self, day, slots, upgrades):
+        require(isinstance(upgrades, list) and len(upgrades) <= slots, "Invalid recorded plan")
+        selected = set()
+        weekday = day % 7
+        for entry in upgrades:
+            fields(entry, ("deployment_id", "package", "version"))
+            deployment_id, package, target = entry["deployment_id"], entry["package"], entry["version"]
+            matching(deployment_id, IDENTIFIER, "deployment_id")
+            matching(package, PACKAGE, "package")
+            matching(target, VERSION, "version")
+            deployment = self.deployments.get(deployment_id)
+            require(deployment is not None and weekday in deployment["windows"], "Invalid plan window")
+            current = self.installed[deployment_id].get(package)
+            require(current is not None and target in self.releases.get(package, {})
+                    and version_key(target) > version_key(current), "Invalid plan upgrade")
+            group = deployment_id, package
+            require(group not in selected, "Repeated plan upgrade")
+            require(any(advisory_id in self.open[deployment_id] and not affected(ranges, version_key(target))
+                        for advisory_id, ranges in self.by_package.get(package, {}).items()),
+                    "Plan upgrade closes no exposure")
+            selected.add(group)
+        if len(selected) == slots:
+            return
+        for deployment_id, packages in self.installed.items():
+            if weekday not in self.deployments[deployment_id]["windows"]:
+                continue
+            opened = self.open[deployment_id]
+            for package, current in packages.items():
+                if (deployment_id, package) not in selected:
+                    require(not any(advisory_id in opened and self.candidate(advisory_id, package, current)
+                                    for advisory_id in self.by_package.get(package, {})),
+                            "Recorded plan leaves a usable slot")
 
     def exposures(self, caller, query):
         require(query.keys() <= {"deployment_id", "limit", "after"}, "Unknown query parameter")

@@ -103,8 +103,14 @@ def replay(reset, events, trusted=False):
         body = event["body"]
         validate(operation, body)
         saved_plan = None
-        if trusted and operation == "plan" and event["status"] == 201:
-            saved_plan = event["response"]["plan"]["upgrades"]
+        if operation == "plan" and event["status"] == 201:
+            # Restore the original decisions even if the planner changes.
+            fields(event["response"], ("plan",))
+            plan = event["response"]["plan"]
+            fields(plan, ("day", "slots", "upgrades"))
+            saved_plan = plan["upgrades"]
+            if not trusted:
+                fleet.validate_plan(body["day"], body["slots"], saved_plan)
         status, response = mutation_result(fleet, operation, resource, body, saved_plan)
         require(status == event["status"] and encode(response) == encode(event["response"]),
                 "Journal result does not match")
